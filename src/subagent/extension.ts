@@ -1,4 +1,3 @@
-import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -6,6 +5,8 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { REPORT_TOOL, SubagentManager, truncate } from "./manager.ts";
+import { createSafeDeliver, replayOutbox } from "./delivery.ts";
+import { defaultSpawn } from "./pi-cli.ts";
 import type { SpawnFn, SubagentInfo } from "./types.ts";
 import type { Exec } from "../types.ts";
 
@@ -42,31 +43,61 @@ const fmt = (i: SubagentInfo) => {
 export function registerSubagentParent(pi: ExtensionAPI, opts: { spawn?: SpawnFn; maxConcurrent?: number } = {}) {
   let mgr: SubagentManager | undefined;
   let ui: ExtensionContext["ui"] | undefined;
+  // 最近一次活跃会话的 cwd：stale 后 captured ctx 仍可读 cwd（pi#7154 实证），
+  // 但每次工具调用/session_start 都刷新，outbox 始终落在最近的工作目录。
+  let lastCwd: string | undefined;
   const extensionPath = fileURLToPath(new URL("../index.ts", import.meta.url));
   const exec: Exec = async (c, a, o) => { const r = await pi.exec(c, a, o); return { stdout: r.stdout, stderr: r.stderr, code: r.code }; };
 
   const render = () => {
-    if (!ui || !mgr) return;
-    const l = mgr.list();
-    const run = l.filter((i) => i.state === "running"), q = l.filter((i) => i.state === "queued");
-    ui.setStatus("subagents", run.length || q.length ? `subagents ● ${run.length} running${q.length ? ` · ${q.length} queued` : ""}: ${run.map((i) => i.id).join(",")}` : undefined);
+    // stale ctx 下 ui.setStatus 同样会 throw（pi#7154）；状态栏只是展示，不得影响管理器。
+    try {
+      if (!ui || !mgr) return;
+      const l = mgr.list();
+      const run = l.filter((i) => i.state === "running"), q = l.filter((i) => i.state === "queued");
+      ui.setStatus("subagents", run.length || q.length ? `subagents ● ${run.length} running${q.length ? ` · ${q.length} queued` : ""}: ${run.map((i) => i.id).join(",")}` : undefined);
+    } catch { /* 展示降级，不向外抛 */ }
   };
 
   const manager = (ctx: ExtensionContext) => {
     ui = ctx.ui;
+    lastCwd = ctx.cwd;
     mgr ??= new SubagentManager({
-      spawn: opts.spawn ?? ((cmd, args, o) => spawn(cmd, args, { cwd: o.cwd, env: o.env, stdio: ["pipe", "pipe", "pipe"] })),
+      spawn: opts.spawn ?? defaultSpawn,
       exec, extensionPath, baseDir: join(ctx.cwd, ".pi", "subagents"),
       maxConcurrent: opts.maxConcurrent ?? Number(process.env.PI_SUBAGENT_MAX ?? 3),
     }, {
-      deliver: (t, { wake }) => pi.sendMessage({ customType: "subagent-report", content: t, display: true }, wake ? { triggerTurn: true, deliverAs: "followUp" } : { deliverAs: "followUp" }),
+      // 2026-12-31 根治连续弹窗：sendMessage 在会话替换/重载/compaction 后同步 throw
+      // （stale ctx，pi#7154 进程内不可恢复），旧实现裸抛 → Electron 每异常一弹窗。
+      // createSafeDeliver 负责异常隔离 + outbox 落盘；before_agent_start 钩子负责重放。
+      deliver: createSafeDeliver({
+        baseDir: () => join(lastCwd ?? ctx.cwd, ".pi", "subagents"),
+        send: (t, wake) => pi.sendMessage({ customType: "subagent-report", content: t, display: true }, wake ? { triggerTurn: true, deliverAs: "followUp" } : { deliverAs: "followUp" }),
+      }),
       onChange: render,
     });
     return mgr;
   };
 
-  pi.on("session_start", async (_e, ctx) => { ui = ctx.ui; });
+  pi.on("session_start", async (_e, ctx) => { ui = ctx.ui; lastCwd = ctx.cwd; });
   pi.on("session_shutdown", async () => { mgr?.stopAll(); });
+
+  // 补偿通道：stale 期间落入 outbox 的报告，在下一轮 agent 起始边界以持久化
+  // custom message 补投（15-pi-memory 同模式，事件 ctx 新鲜、stale 后仍可用）。
+  // 不主动 triggerTurn：迟到的报告随下一轮进入主会话，原文另存 outbox-replayed.jsonl。
+  pi.on("before_agent_start", async (_e, ctx) => {
+    const cwd = lastCwd ?? ctx.cwd;
+    if (!cwd) return;
+    const replay = replayOutbox(join(cwd, ".pi", "subagents"));
+    if (!replay) return;
+    return {
+      message: {
+        customType: "subagent-report-replay",
+        content: replay.text,
+        display: true,
+      },
+    };
+  });
 
   pi.registerTool({
     name: "subagent_spawn",
