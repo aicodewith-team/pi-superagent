@@ -36,6 +36,8 @@ export interface ChildLike {
   stdout: { on(ev: "data", cb: (b: Buffer | string) => void): unknown } | null;
   stderr?: { on(ev: "data", cb: (b: Buffer | string) => void): unknown } | null;
   on(ev: "exit", cb: (code: number | null) => void): unknown;
+  on(ev: "error", cb: (err: Error) => void): unknown;
+  on(ev: "close", cb: (code: number | null) => void): unknown;
   kill(sig?: NodeJS.Signals): unknown;
 }
 export type SpawnFn = (cmd: string, args: string[], opts: { cwd: string; env: NodeJS.ProcessEnv }) => ChildLike;

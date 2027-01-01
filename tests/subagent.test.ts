@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { EventEmitter } from "node:events";
 import { mkdtemp, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -90,12 +90,13 @@ describe("subagent manager", () => {
   it("steers a running subagent and stops it", async () => {
     const { m, kids } = await setup(() => {});
     const i = await m.spawn({ task: "long" });
-    void m.message(i.id, "focus on tests");
+    const steering = m.message(i.id, "focus on tests");
     expect(kids[0].sent.at(-1)).toMatchObject({ type: "steer", message: "focus on tests" });
     m.stop(i.id);
     expect(kids[0].sent.at(-1)).toMatchObject({ type: "abort" });
     kids[0].emitEv({ type: "agent_settled", aborted: true });
     expect(i.state).toBe("stopped");
+    await expect(steering).rejects.toThrow("stopped");
     await expect(m.message(i.id, "x")).rejects.toThrow();
   });
 
@@ -112,5 +113,77 @@ describe("subagent manager", () => {
     await m.spawn({ task: "x" });
     kids[0].emitEv({ type: "extension_ui_request", id: "u1", method: "confirm" });
     expect(kids[0].sent.at(-1)).toEqual({ type: "extension_ui_response", id: "u1", cancelled: true });
+  });
+});
+
+describe("subagent recovery regressions", () => {
+  it("reports assistant stopReason=error as failed with the real provider error", async () => {
+    const providerError = '403 {"error":{"type":"forbidden","message":"Request not allowed"}}';
+    const { m, msgs } = await setup((fp, c) => {
+      if (c.type === "prompt") setImmediate(() => {
+        fp.emitEv({ type: "response", id: c.id, success: true, data: { disposition: "started" } });
+        fp.emitEv({ type: "message_end", message: { role: "assistant", content: [], stopReason: "error", errorMessage: providerError } });
+        fp.emitEv({ type: "agent_settled", aborted: false });
+      });
+      if (c.type === "get_last_assistant_text") setImmediate(() => fp.emitEv({ type: "response", id: c.id, success: true, data: {} }));
+    });
+    const i = await m.spawn({ task: "provider failure" });
+    await wait(40);
+    expect(i.state).toBe("failed");
+    expect(msgs.at(-1)!.t).toContain("403");
+    expect(msgs.at(-1)!.t).toContain("Request not allowed");
+    expect(msgs.at(-1)!.t).not.toContain("(no final text)");
+  });
+
+  it("falls back to event-captured assistant text when the final-text RPC fails", async () => {
+    const { m, msgs } = await setup((fp, c) => {
+      if (c.type === "prompt") setImmediate(() => {
+        fp.emitEv({ type: "response", id: c.id, success: true, data: { disposition: "started" } });
+        fp.emitEv({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "EVENT_FALLBACK_OK" }], stopReason: "stop" } });
+        fp.emitEv({ type: "agent_settled", aborted: false });
+      });
+      // get_last_assistant_text intentionally never answers; commandTimeoutMs rejects it.
+    }, { commandTimeoutMs: 50 });
+    const i = await m.spawn({ task: "fallback" });
+    await wait(120);
+    expect(i.state).toBe("done");
+    expect(msgs.at(-1)!.t).toContain("EVENT_FALLBACK_OK");
+    expect(await readFile(join(i.logDir, "events.jsonl"), "utf8")).toContain("final_text_rpc_error");
+  });
+
+  it("does not log a spurious final-text timeout after a fast RPC response", async () => {
+    vi.useFakeTimers();
+    try {
+      const { m, kids } = await setup(() => {});
+      const i = await m.spawn({ task: "fast rpc" });
+      const kid = kids[0];
+      kid.emitEv({ type: "response", id: "c1", success: true, data: { disposition: "started" } });
+      kid.emitEv({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "FAST_RPC_OK" }], stopReason: "stop" } });
+      kid.emitEv({ type: "agent_settled", aborted: false });
+      kid.emitEv({ type: "response", id: "c2", success: true, data: { text: "FAST_RPC_OK" } });
+      await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+      expect(i.state).toBe("done");
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(await readFile(join(i.logDir, "events.jsonl"), "utf8")).not.toContain("final_text_rpc_timeout");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("fails promptly when the child emits a spawn error", async () => {
+    const { m, kids, msgs } = await setup(() => {});
+    const i = await m.spawn({ task: "missing pi" });
+    kids[0].emit("error", new Error("spawn pi ENOENT"));
+    expect(i.state).toBe("failed");
+    expect(i.error).toContain("ENOENT");
+    expect(msgs.at(-1)!.t).toContain("failed");
+  });
+
+  it("fails instead of hanging forever when the prompt RPC has no response", async () => {
+    const { m } = await setup(() => {}, { commandTimeoutMs: 50 });
+    const i = await m.spawn({ task: "silent child" });
+    await wait(100);
+    expect(i.state).toBe("failed");
+    expect(i.error).toContain("prompt rejected");
   });
 });
